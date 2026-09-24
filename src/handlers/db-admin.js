@@ -4,6 +4,23 @@
 
 module.exports = function registerDbAdminHandlers(ctx, safeHandle) {
 
+    // Une cellule éditée arrive toujours en texte. SQLite ne convertit '12.5' en REAL que
+    // si la chaîne est un nombre au format SQL : '12,5' (saisie à la française) serait
+    // stockée en TEXT et casserait tout le code qui fait de l'arithmétique sur la colonne
+    // (toFixed sur les soldes, concaténation au lieu d'addition dans les traitements).
+    async function normaliserValeur(table, column, value) {
+        if (value === null || typeof value !== 'string') return value;
+        const pragma = await ctx.db.execute(`PRAGMA table_info("${table}")`);
+        const col = pragma.rows.find(r => r.name === column);
+        const type = String(col?.type || '').toUpperCase();
+        if (!/REAL|INT|NUM|FLOA|DOUB/.test(type)) return value;
+        const nombre = Number(value.trim().replace(',', '.'));
+        if (value.trim() === '' || Number.isNaN(nombre)) {
+            throw new Error(`Valeur non numérique pour la colonne ${column} : « ${value} »`);
+        }
+        return nombre;
+    }
+
     safeHandle('db-list-tables', async () => {
         const result = await ctx.db.execute(`
             SELECT name FROM sqlite_master
@@ -48,7 +65,7 @@ module.exports = function registerDbAdminHandlers(ctx, safeHandle) {
 
     safeHandle('db-update-cell', async (event, table, pkName, pkValue, column, newValue) => {
         if (!pkName) throw new Error('Table sans clé primaire — édition impossible');
-        const value = newValue === '' ? null : newValue;
+        const value = await normaliserValeur(table, column, newValue === '' ? null : newValue);
         await ctx.db.execute({
             sql: `UPDATE "${table}" SET "${column}" = ? WHERE "${pkName}" = ?`,
             args: [value, pkValue]
@@ -70,7 +87,8 @@ module.exports = function registerDbAdminHandlers(ctx, safeHandle) {
         if (cols.length === 0) throw new Error('Aucune valeur à insérer');
         const colsSql = cols.map(c => `"${c}"`).join(', ');
         const placeholders = cols.map(() => '?').join(', ');
-        const args = cols.map(c => values[c] === '' ? null : values[c]);
+        const args = [];
+        for (const c of cols) args.push(await normaliserValeur(table, c, values[c] === '' ? null : values[c]));
         const result = await ctx.db.execute({
             sql: `INSERT INTO "${table}" (${colsSql}) VALUES (${placeholders})`,
             args

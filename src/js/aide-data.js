@@ -96,7 +96,7 @@ window.AIDE_DATA = [
     </ul>
   </li>
   <li><strong>Double-cliquer</strong> sur la cellule à modifier (<code>cp_n</code>, <code>cp_n1</code>, <code>rtt</code> ou <code>recup_heures</code>).</li>
-  <li>Saisir la nouvelle valeur, valider avec <kbd>Entrée</kbd>.</li>
+  <li>Saisir la nouvelle valeur, valider avec <kbd>Entrée</kbd>. La virgule et le point sont acceptés comme séparateur décimal (<code>12,5</code> = <code>12.5</code>) ; une valeur non numérique est refusée.</li>
   <li>Fermer la fenêtre → l'app rafraîchit les vues automatiquement (soldes, calendriers, tuiles).</li>
 </ol>
 
@@ -119,6 +119,7 @@ WHERE s.id = 5 AND sol.annee = 2026;
 
 -- Rectifier en une requête (exemple)
 UPDATE soldes SET cp_n = cp_n - 0.42 WHERE salarie_id = 5 AND annee = 2026;</code></pre>
+<p>En SQL libre, les décimales s'écrivent <strong>avec un point</strong> et sans guillemets (<code>12.5</code>, pas <code>'12,5'</code>) : une valeur entre guillemets avec une virgule serait enregistrée comme du texte et fausserait les soldes.</p>
 
 <h4>Vérifications post-correctif</h4>
 <ul>
@@ -129,7 +130,7 @@ UPDATE soldes SET cp_n = cp_n - 0.42 WHERE salarie_id = 5 AND annee = 2026;</cod
 
 <p class="aide-tip"><i class="fa-solid fa-triangle-exclamation"></i> <strong>Précautions :</strong></p>
 <ul>
-  <li>Le DB Browser n'a <strong>aucun garde-fou</strong> — pas de validation des valeurs, pas d'historique, pas de notification au salarié.</li>
+  <li>Le DB Browser a <strong>très peu de garde-fous</strong> — seul le format numérique est contrôlé à l'édition d'une cellule ; pas de contrôle de cohérence, pas d'historique, pas de notification au salarié.</li>
   <li>Toujours <strong>vérifier deux fois</strong> avant de valider une modification (l'undo n'existe pas).</li>
   <li>Pour un changement de statut <strong>arrêt maladie</strong>, ne JAMAIS toucher <code>salaries.en_arret_maladie</code> en SQL — passer par la fiche UI (qui ajoute automatiquement la ligne <code>historique_taux</code>).</li>
   <li>Si possible, prendre une <strong>capture d'écran</strong> de l'état avant modification pour traçabilité.</li>

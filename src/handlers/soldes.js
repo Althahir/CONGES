@@ -5,7 +5,11 @@ module.exports = function registerSoldesHandlers(ctx, safeHandle) {
             sql: 'SELECT * FROM soldes WHERE salarie_id = ? AND annee = ?',
             args: [salarieId, annee]
         });
-        return result.rows[0] || { salarie_id: salarieId, annee, cp_n1: 0, cp_n: 0, rtt: 0, recup_heures: 0 };
+        const row = result.rows[0];
+        if (!row) return { salarie_id: salarieId, annee, cp_n1: 0, cp_n: 0, rtt: 0, recup_heures: 0 };
+        // Filet : une valeur saisie en texte (ex. '12,5' via SQL libre) ne doit pas faire planter l'UI
+        const num = v => Number(String(v ?? 0).replace(',', '.')) || 0;
+        return { ...row, cp_n1: num(row.cp_n1), cp_n: num(row.cp_n), rtt: num(row.rtt), recup_heures: num(row.recup_heures) };
     });
 
     safeHandle('updateSoldes', async (event, salarieId, annee, soldes) => {
