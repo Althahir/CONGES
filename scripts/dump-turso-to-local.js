@@ -10,9 +10,13 @@
  * Effets :
  *   - Backup automatique de DOCS/conges.db existante en DOCS/conges.db.bak (si présente)
  *   - Recrée DOCS/conges.db à l'identique de Turso : schémas (tables + indexes) + toutes les lignes
+ *   - Remet le mot de passe « dev » sur tous les comptes de la copie LOCALE (jamais sur Turso),
+ *     pour pouvoir se connecter avec n'importe quel compte en dev.
+ *     Option --garder-mdp : conserve les vrais hash copiés depuis la prod.
  */
 
 const { createClient } = require('@libsql/client');
+const bcrypt = require('bcrypt');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
@@ -111,6 +115,17 @@ async function main() {
         for (const v of fkCheck.rows.slice(0, 10)) console.warn('   ', v);
     }
     await local.execute('PRAGMA foreign_keys = ON');
+
+    // 7. Mot de passe « dev » sur tous les comptes — UNIQUEMENT sur la copie locale (client `local`)
+    if (process.argv.includes('--garder-mdp')) {
+        console.log('\n🔒 Mots de passe de la prod conservés (--garder-mdp)');
+    } else {
+        const hash = await bcrypt.hash('dev', 10);
+        await local.execute({ sql: 'UPDATE salaries SET mot_de_passe = ?, premiere_connexion = 0', args: [hash] });
+        const comptes = await local.execute('SELECT prenom, email, role FROM salaries WHERE actif = 1 ORDER BY role, prenom');
+        console.log('\n🔑 Mot de passe « dev » appliqué à tous les comptes de la base locale :');
+        for (const c of comptes.rows) console.log(`   ${String(c.role).padEnd(12)} ${String(c.prenom).padEnd(10)} ${c.email}`);
+    }
 
     console.log(`\n✅ Synchronisation terminée — ${tables.length} table(s), ${totalRows} ligne(s) au total`);
     console.log(`   ${localPath}`);

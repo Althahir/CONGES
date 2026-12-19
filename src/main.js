@@ -1,5 +1,6 @@
-const { app, BrowserWindow, ipcMain, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, dialog, powerMonitor } = require('electron');
 const { createClient } = require('@libsql/client');
+const { clientAvecRetry } = require('./handlers/utils-db');
 const fs = require('fs');
 const path = require('path');
 if (require('electron-squirrel-startup')) {
@@ -202,7 +203,8 @@ require('./handlers/ics')(ctx, safeHandle);
 async function connectDatabase(tursoConfig) {
     const clientOpts = { url: tursoConfig.url };
     if (tursoConfig.authToken) clientOpts.authToken = tursoConfig.authToken;
-    ctx.db = createClient(clientOpts);
+    // Lectures retentées automatiquement sur erreur réseau (cf. utils-db.js)
+    ctx.db = clientAvecRetry(createClient(clientOpts));
     console.log('Connecté :', tursoConfig.url);
     await runMigrations();
 }
@@ -476,6 +478,18 @@ const MIGRATIONS = [
             args: []
         });
     },
+
+    // v10 : index présents en prod LCE (ajoutés hors code, avant/pendant la migration Turso)
+    //       mais jamais créés par une migration → une base neuve ne les aurait pas.
+    //       IF NOT EXISTS : no-op chez LCE, création sur une base neuve.
+    //       + idx_absences_date_fin : getAllAbsences(annee) filtre par période (calendrier
+    //       global rappelé à chaque polling) — le coût ne dépend plus de l'ancienneté de l'historique.
+    async function v10(db) {
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_historique_type_annee ON historique_traitements(type, annee)');
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_notifications_lue ON notifications(lue)');
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_notifications_user ON notifications(user_id)');
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_absences_date_fin ON absences(date_fin)');
+    },
 ];
 
 async function runMigrations() {
@@ -567,6 +581,36 @@ app.whenReady().then(async () => {
 
     setTimeout(lancerVerificationTraitements, 2000);
     setInterval(lancerVerificationTraitements, INTERVALLE_VERIF_TRAITEMENTS);
+
+    // Purge des notifications lues de plus de 6 mois (la table n'était jamais vidée).
+    // Lancée à chaque démarrage, sur chaque poste : idempotente et quasi gratuite.
+    // L'audit des traitements reste dans historique_traitements, non concerné.
+    setTimeout(async () => {
+        try {
+            const r = await ctx.db.execute("DELETE FROM notifications WHERE lue = 1 AND date_creation < datetime('now', '-6 months')");
+            if (Number(r.rowsAffected) > 0) console.log(`[DB] ${r.rowsAffected} notification(s) lue(s) de plus de 6 mois purgée(s)`);
+        } catch (err) {
+            console.error('Erreur purge notifications :', err);
+        }
+    }, 5000);
+
+    // Réveil de la connexion Turso : après une sortie de veille ou un retour sur la fenêtre,
+    // la connexion réseau peut être morte. Un petit SELECT 1 (retenté automatiquement par
+    // clientAvecRetry) la rétablit AVANT que l'utilisateur clique sur une action.
+    // Throttle 60 s pour ne pas pinger à chaque alt-tab.
+    let dernierReveil = 0;
+    async function reveillerConnexion(origine) {
+        if (Date.now() - dernierReveil < 60 * 1000) return;
+        dernierReveil = Date.now();
+        try {
+            await ctx.db.execute('SELECT 1');
+        } catch (err) {
+            console.warn(`[DB] Réveil connexion (${origine}) échoué :`, err.message);
+        }
+    }
+    powerMonitor.on('resume', () => { dernierReveil = 0; reveillerConnexion('sortie de veille'); });
+    powerMonitor.on('unlock-screen', () => reveillerConnexion('déverrouillage'));
+    app.on('browser-window-focus', () => reveillerConnexion('focus fenêtre'));
 
     app.on('activate', function () {
         if (BrowserWindow.getAllWindows().length === 0) createWindow();

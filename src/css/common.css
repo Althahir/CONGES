@@ -109,6 +109,12 @@ body {
     z-index: 1000;
 }
 
+/* Modales d'action (confirmations, refus) : au-dessus des toasts (9999) et du DB Browser /
+   import (10000-10001), pour qu'aucun toast ne recouvre un bouton ou un champ de saisie. */
+.modal.modal-premier-plan {
+    z-index: 10050;
+}
+
 .modal-content {
     background: white;
     border-radius: 8px;
@@ -183,6 +189,7 @@ body {
     margin: 0;
     color: var(--bleu);
     font-size: 0.95em;
+    white-space: pre-line;  /* les \n des messages de confirmModal deviennent des retours à la ligne */
 }
 .label-motif-refus {
     display: block;
@@ -940,14 +947,20 @@ body {
 #mes-conges-section .jours-mois {
     display: grid;
     grid-template-columns: repeat(7, 1fr);
-    grid-template-rows: repeat(6, 1fr);
+    /* minmax(0, 1fr) + min-height: 0 : les 6 lignes se partagent la hauteur du cadre du mois
+       au lieu d'imposer leur contenu → un mois sur 6 lignes (ex. mars / août 2026) ne déborde
+       plus sur le mois du dessous. */
+    grid-template-rows: repeat(6, minmax(0, 1fr));
     gap: 1px;
     flex: 1;
+    min-height: 0;
     user-select: none;
 }
 
 #mes-conges-section .jour {
     width: 100%;
+    height: auto;      /* neutralise .jour { height: 30px } de dashboard-admin.css (débordement des mois à 6 lignes) */
+    min-height: 0;
     display: flex;
     align-items: center;
     justify-content: center;
@@ -2231,3 +2244,37 @@ body {
 }
 
 
+/* ========== MISE EN ÉVIDENCE DU MOIS EN COURS ET DU JOUR J ========== */
+/* « Mes Congés » (user + admin) : cadre orange autour du mois, pastille sur son titre,
+   anneau orange autour du jour J (box-shadow : ne gêne ni l'outline dashed des demandes
+   en attente ni les dégradés des demi-journées). */
+#mes-conges-section .mois-calendrier.mois-courant {
+    box-shadow: 0 0 0 2px var(--orange), 0 4px 10px rgba(237, 113, 17, 0.25);
+}
+#mes-conges-section .mois-calendrier.mois-courant .mois-header {
+    background: var(--orange);
+    color: white;
+    border-radius: 4px;
+    padding: 1px 0;
+}
+#mes-conges-section .jour.aujourdhui {
+    box-shadow: 0 0 0 2px var(--orange);
+    font-weight: bold;
+    z-index: 1;
+}
+#mes-conges-section .jour.aujourdhui:not(.cp):not(.rtt):not(.recup):not(.maladie):not(.ferie) {
+    color: var(--orange);
+    background: rgba(237, 113, 17, 0.12);
+}
+
+/* « Calendrier général » (user + admin) : en-tête du mois en orange, cellule du jour J encadrée */
+.calendrier-table thead th.mois-courant {
+    background: var(--orange);
+}
+.calendrier-table td.jour-aujourdhui {
+    box-shadow: inset 0 0 0 2px var(--orange);
+}
+.calendrier-table td.jour-aujourdhui .jour-numero {
+    color: var(--orange);
+    font-weight: bold;
+}

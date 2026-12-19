@@ -56,11 +56,38 @@ rafraichirEtatRappel();
 document.getElementById('email').addEventListener('change', rafraichirEtatRappel);
 document.getElementById('email').addEventListener('blur', rafraichirEtatRappel);
 
+// Confirmation maison : pas de confirm() natif (sous Windows, Electron peut perdre le focus
+// clavier après sa fermeture → champs email / mot de passe inutilisables jusqu'à un Alt+Tab).
+function confirmLogin(message) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement('div');
+        overlay.className = 'modal modal-premier-plan';
+        overlay.style.display = 'flex';
+        overlay.innerHTML = `
+            <div class="modal-content" style="max-width: 400px;">
+                <div class="modal-header">
+                    <h3><i class="fa-solid fa-circle-question"></i> Confirmation</h3>
+                </div>
+                <div class="modal-body"><p class="texte-refus-demande"></p></div>
+                <div class="modal-footer">
+                    <button type="button" class="btn-secondary js-cancel">Annuler</button>
+                    <button type="button" class="btn-primary js-confirm">Confirmer</button>
+                </div>
+            </div>`;
+        overlay.querySelector('.texte-refus-demande').textContent = message;
+        document.body.appendChild(overlay);
+        const close = (r) => { overlay.remove(); resolve(r); };
+        overlay.querySelector('.js-cancel').addEventListener('click', () => close(false));
+        overlay.querySelector('.js-confirm').addEventListener('click', () => close(true));
+        overlay.querySelector('.js-confirm').focus();
+    });
+}
+
 // Bouton "Oublier ce mot de passe"
 document.getElementById('btnOublierMdp').addEventListener('click', async () => {
     const email = document.getElementById('email').value.trim();
     if (!email) return;
-    if (!confirm('Oublier le mot de passe mémorisé pour cet email ?')) return;
+    if (!(await confirmLogin('Oublier le mot de passe mémorisé pour cet email ?'))) return;
     await window.api.deleteCredential(email);
     document.getElementById('password').value = '';
     document.getElementById('rememberMe').checked = false;

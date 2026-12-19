@@ -222,10 +222,23 @@ function escapeHtmlUser(str) {
 }
 
 // Modale de confirmation jolie réutilisable. Retourne une promise true/false.
+// Message lisible d'une erreur IPC (retire le préfixe Electron et le marqueur [RESEAU])
+function messageErreurIpc(err) {
+    return String((err && err.message) || err || 'Erreur inconnue')
+        .replace(/^Error invoking remote method '[^']*':\s*/, '')
+        .replace(/^(Error|LibsqlError):\s*/, '')
+        .replace(/^\[RESEAU\]\s*/, '');
+}
+
+// Remplaçant d'alert() — les dialogues natifs sont bannis (perte de focus clavier sous Windows)
+function toastErreurUser(titre, message) {
+    afficherToastUser({ statut: 'error', titre, message });
+}
+
 function confirmModal({ titre, message, info, iconClass, confirmText, confirmClass, cancelText, checkboxLabel, checkboxChecked }) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
-        overlay.className = 'modal';
+        overlay.className = 'modal modal-premier-plan';
         overlay.style.display = 'flex';
         // Si checkboxLabel est fourni : retourne { confirmed, checkboxChecked }
         // Sinon (rétro-compat) : retourne directement le boolean.
@@ -370,13 +383,24 @@ async function chargerMesDemandesEnCours(toutesAbsences) {
                 genererCalendrier();
             } catch (err) {
                 console.error('Erreur annulation demande:', err);
-                alert('Erreur : ' + (err.message || err));
+                toastErreurUser('Annulation impossible', messageErreurIpc(err));
             }
         });
     });
 }
 
 // ========== GÉNÉRATION DU CALENDRIER ==========
+
+// Date du jour au format ISO local (AAAA-MM-JJ) — sert à mettre en évidence le jour J
+// et le mois en cours dans les calendriers « Mes Congés » et « Calendrier général ».
+function isoAujourdhui() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function estMoisCourant(annee, mois) {
+    const d = new Date();
+    return annee === d.getFullYear() && mois === d.getMonth();
+}
 
 function genererCalendrier() {
     const calendrierContainer = document.getElementById('calendrierAnnuel');
@@ -390,6 +414,7 @@ function genererCalendrier() {
     for (let mois = 0; mois < 12; mois++) {
         const moisDiv = document.createElement('div');
         moisDiv.className = 'mois-calendrier';
+        if (estMoisCourant(anneeActuelle, mois)) moisDiv.classList.add('mois-courant');
         
         // Header du mois
         const headerDiv = document.createElement('div');
@@ -438,6 +463,7 @@ function genererCalendrier() {
             jourDiv.className = 'jour';
             jourDiv.textContent = jour;
             jourDiv.dataset.date = dateISO;
+            if (dateISO === isoAujourdhui()) jourDiv.classList.add('aujourdhui');
 
             // Weekend (samedi = 6, dimanche = 0)
             if (dayOfWeek === 0 || dayOfWeek === 6) {
@@ -1434,7 +1460,7 @@ async function chargerCalendrierGlobal() {
         const container = document.getElementById('calendrierGlobal');
 
         const salaries = await window.api.getAllSalaries();
-        const toutesAbsences = await window.api.getAllAbsences();
+        const toutesAbsences = await window.api.getAllAbsences(anneeActuelle);
         const joursFeriesCal = await window.api.getJoursFeries(anneeActuelle);
 
         const absencesAnnee = toutesAbsences.filter(abs => {
@@ -1478,7 +1504,9 @@ async function chargerCalendrierGlobal() {
 
         let tableHTML = '<div class="calendrier-lineaire"><table class="calendrier-table">';
         tableHTML += '<thead><tr>';
-        nomsMois.forEach(mois => { tableHTML += `<th>${mois}</th>`; });
+        nomsMois.forEach((mois, i) => {
+            tableHTML += `<th${estMoisCourant(anneeActuelle, i) ? ' class="mois-courant"' : ''}>${mois}</th>`;
+        });
         tableHTML += '</tr></thead><tbody>';
 
         for (let jour = 1; jour <= 31; jour++) {
@@ -1498,6 +1526,7 @@ async function chargerCalendrierGlobal() {
                     const absentsJour = absencesAnnee.filter(abs => dateISO >= abs.date_debut && dateISO <= abs.date_fin);
 
                     let cellClass = '';
+                    if (dateISO === isoAujourdhui()) cellClass += 'jour-aujourdhui ';
                     if (estFerie) cellClass += 'jour-ferie ';
                     if (estWeekend) cellClass += 'jour-weekend ';
 
@@ -1614,7 +1643,13 @@ async function init() {
 
     // Polling toutes les 30s pour détecter les changements depuis d'autres postes
     // (validation/refus admin, autres poses, traitements auto)
-    window._pollingIntervalId = setInterval(async () => {
+    // Polling suspendu quand la fenêtre est réduite / masquée (document.hidden) : aucune
+    // requête Turso pour un poste laissé ouvert en arrière-plan. Rafraîchissement immédiat
+    // au retour. Garde anti-chevauchement si un tick dure plus longtemps que prévu.
+    let _pollingEnCours = false;
+    const tickPolling = async () => {
+        if (document.hidden || _pollingEnCours) return;
+        _pollingEnCours = true;
         try {
             await loadSoldes();
             await chargerAbsences();
@@ -1643,8 +1678,14 @@ async function init() {
             _purgerBufferValidation();
         } catch (e) {
             console.error('[POLLING] Erreur:', e);
+        } finally {
+            _pollingEnCours = false;
         }
-    }, 30000);
+    };
+    window._pollingIntervalId = setInterval(tickPolling, 30000);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) tickPolling();
+    });
 }
 
 // ========== TOAST (workflow validation) — même structure que côté admin ==========
@@ -2060,7 +2101,7 @@ async function sauverEditionRecupUser(id) {
     const commentaire = tr.querySelector('.edit-commentaire').value.trim();
 
     if (!date || isNaN(heures) || heures <= 0) {
-        alert('La date est obligatoire et le nombre d\'heures doit être positif.');
+        toastErreurUser('Saisie incomplète', 'La date est obligatoire et le nombre d\'heures doit être positif.');
         return;
     }
 
@@ -2073,7 +2114,7 @@ async function sauverEditionRecupUser(id) {
         genererCalendrier();
     } catch (e) {
         console.error('Erreur modification heure récup:', e);
-        alert('Erreur lors de la modification : ' + (e.message || e));
+        toastErreurUser('Modification impossible', messageErreurIpc(e));
     }
 }
 
@@ -2102,7 +2143,7 @@ async function supprimerRecupUser(id) {
         genererCalendrier();
     } catch (e) {
         console.error('Erreur suppression heure récup:', e);
-        alert('Erreur lors de la suppression : ' + (e.message || e));
+        toastErreurUser('Suppression impossible', messageErreurIpc(e));
     }
 }
 

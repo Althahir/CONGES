@@ -1,15 +1,26 @@
+const { avecRetry } = require('./utils-db');
+
 module.exports = function registerAbsencesHandlers(ctx, safeHandle) {
 
     // Débit des soldes pour une absence validée (logique partagée avec updateSoldesAfterAbsence)
-    async function debiterSoldes(salarieId, annee, type, dureeJours, dureeHeures, absenceId) {
+    // `db` : client ou transaction en cours (validerAbsence passe sa transaction).
+    async function debiterSoldes(salarieId, annee, type, dureeJours, dureeHeures, absenceId, db = ctx.db) {
         if (type === 'MALADIE') return;
 
-        const soldesResult = await ctx.db.execute({
+        const soldesResult = await db.execute({
             sql: 'SELECT * FROM soldes WHERE salarie_id = ? AND annee = ?',
             args: [salarieId, annee]
         });
-        const soldes = soldesResult.rows[0];
-        if (!soldes) throw new Error('Soldes introuvables');
+        let soldes = soldesResult.rows[0];
+        if (!soldes) {
+            // Ex. demande pour janvier validée en décembre : la ligne de l'année suivante n'est
+            // créée qu'au 1er traitement CP mensuel. On la crée à zéro (comme traitements.js).
+            await db.execute({
+                sql: 'INSERT INTO soldes (salarie_id, annee, cp_n, cp_n1, rtt, recup_heures) VALUES (?, ?, 0, 0, 0, 0)',
+                args: [salarieId, annee]
+            });
+            soldes = { cp_n1: 0, cp_n: 0, rtt: 0, recup_heures: 0 };
+        }
 
         let cp_n1 = soldes.cp_n1;
         let cp_n = soldes.cp_n;
@@ -37,13 +48,13 @@ module.exports = function registerAbsencesHandlers(ctx, safeHandle) {
             else if (dureeJours && dureeJours > 0) recup_heures -= dureeJours * 7;
         }
 
-        await ctx.db.execute({
+        await db.execute({
             sql: `UPDATE soldes SET cp_n1 = ?, cp_n = ?, rtt = ?, recup_heures = ?, derniere_maj = CURRENT_TIMESTAMP WHERE salarie_id = ? AND annee = ?`,
             args: [cp_n1, cp_n, rtt, recup_heures, salarieId, annee]
         });
 
         if (absenceId && (type === 'CP' || type === 'CP_N' || type === 'CP_N1')) {
-            await ctx.db.execute({
+            await db.execute({
                 sql: 'UPDATE absences SET debite_cp_n1 = ?, debite_cp_n = ? WHERE id = ?',
                 args: [debiteN1, debiteN, absenceId]
             });
@@ -66,11 +77,17 @@ module.exports = function registerAbsencesHandlers(ctx, safeHandle) {
         return result.rows;
     });
 
-    safeHandle('getAllAbsences', async (event) => {
-        const result = await ctx.db.execute({
-            sql: "SELECT a.*, s.nom, s.prenom FROM absences a JOIN salaries s ON a.salarie_id = s.id WHERE a.statut IN ('valide', 'en_attente') ORDER BY a.date_debut DESC",
-            args: []
-        });
+    // annee (optionnel) : ne renvoie que les absences qui touchent cette année. Le calendrier
+    // global la rappelle à chaque polling (30 s) : sans filtre, le coût (rows read Turso)
+    // grossirait indéfiniment avec l'historique. Sans annee : tout l'historique (rétro-compat).
+    safeHandle('getAllAbsences', async (event, annee) => {
+        let sql = "SELECT a.*, s.nom, s.prenom FROM absences a JOIN salaries s ON a.salarie_id = s.id WHERE a.statut IN ('valide', 'en_attente')";
+        const args = [];
+        if (Number.isInteger(annee)) {
+            sql += ' AND a.date_fin >= ? AND a.date_debut <= ?';
+            args.push(`${annee}-01-01`, `${annee}-12-31`);
+        }
+        const result = await ctx.db.execute({ sql: sql + ' ORDER BY a.date_debut DESC', args });
         return result.rows;
     });
 
@@ -192,70 +209,91 @@ module.exports = function registerAbsencesHandlers(ctx, safeHandle) {
         return { success: true, id: absenceId, statut };
     });
 
-    safeHandle('validerAbsence', async (event, absenceId, adminId) => {
-        // UPDATE conditionnel : on ne valide que si la demande est encore en_attente.
-        // Si quelqu'un d'autre l'a déjà traitée (ou si le user l'a supprimée entre-temps),
-        // rowsAffected = 0 et on abort sans débiter le solde (pas de race condition).
-        const upd = await ctx.db.execute({
-            sql: `UPDATE absences SET statut = 'valide', date_validation = CURRENT_TIMESTAMP, validee_par = ? WHERE id = ? AND statut = 'en_attente'`,
-            args: [adminId, absenceId]
-        });
-        if (Number(upd.rowsAffected) === 0) {
-            throw new Error('Demande introuvable ou déjà traitée (probablement retirée par le salarié).');
-        }
+    // ---------- Validation / refus : transaction + retry réseau ----------
+    // Avant (déc. 2026) : UPDATE statut puis débit des soldes en requêtes séparées. Une coupure
+    // réseau entre les deux laissait une demande « valide » sans débit, et chaque reclic
+    // affichait « déjà traitée ». Désormais :
+    //  - tout (statut + soldes + notif DB) est écrit dans UNE transaction : tout passe ou rien ;
+    //  - en cas d'erreur réseau, avecRetry rejoue l'opération ;
+    //  - si un essai précédent a en fait été commité (réponse perdue), l'UPDATE conditionnel
+    //    ne touche aucune ligne : on relit le statut et, s'il correspond à cet admin, on
+    //    considère l'opération comme réussie (idempotence).
 
-        // Maintenant la ligne est en 'valide'. On la relit pour avoir les infos pour le débit + notif.
-        const absResult = await ctx.db.execute({
-            sql: 'SELECT * FROM absences WHERE id = ?',
-            args: [absenceId]
-        });
-        const absence = absResult.rows[0];
-        if (!absence) throw new Error('Absence introuvable après validation');
+    // Relit une demande après un UPDATE conditionnel sans effet : succès « déjà fait » si
+    // c'est ce même admin qui l'a passée au statut voulu, sinon erreur métier (pas de retry).
+    async function verifierDejaTraitee(absenceId, adminId, statutVoulu) {
+        const r = await ctx.db.execute({ sql: 'SELECT * FROM absences WHERE id = ?', args: [absenceId] });
+        const a = r.rows[0];
+        if (a && a.statut === statutVoulu && Number(a.validee_par) === Number(adminId)) return a;
+        throw new Error('Demande introuvable ou déjà traitée (probablement retirée par le salarié).');
+    }
 
-        const annee = new Date(absence.date_debut).getFullYear();
-        await debiterSoldes(absence.salarie_id, annee, absence.type, absence.duree_jours, absence.duree_heures, absenceId);
-
-        // Notif ciblée salarié
+    async function validerAbsenceUneFois(absenceId, adminId) {
+        const tx = await ctx.db.transaction('write');
         try {
+            const upd = await tx.execute({
+                sql: `UPDATE absences SET statut = 'valide', date_validation = CURRENT_TIMESTAMP, validee_par = ? WHERE id = ? AND statut = 'en_attente'`,
+                args: [adminId, absenceId]
+            });
+            if (Number(upd.rowsAffected) === 0) {
+                await tx.rollback();
+                const absence = await verifierDejaTraitee(absenceId, adminId, 'valide');
+                return { absence, notifId: null, dejaTraitee: true };
+            }
+
+            const absence = (await tx.execute({ sql: 'SELECT * FROM absences WHERE id = ?', args: [absenceId] })).rows[0];
+            if (!absence) throw new Error('Absence introuvable après validation');
+
+            const annee = new Date(absence.date_debut).getFullYear();
+            await debiterSoldes(absence.salarie_id, annee, absence.type, absence.duree_jours, absence.duree_heures, absenceId, tx);
+
+            // Notif ciblée salarié — dans la transaction : pas de notif sans validation, ni l'inverse
             const typeLabel = LABELS_TYPE[absence.type] || absence.type;
             const periode = `du ${formatDate(absence.date_debut)} au ${formatDate(absence.date_fin)}`;
             const titre = `Demande validée ✓`;
             const message = `Votre demande ${typeLabel} ${periode} a été validée.`;
-            const details = JSON.stringify({ absence_id: absenceId });
-            const insRes = await ctx.db.execute({
+            const insRes = await tx.execute({
                 sql: `INSERT INTO notifications (type, titre, message, details, statut, user_id) VALUES ('demande_validee', ?, ?, ?, 'success', ?)`,
-                args: [titre, message, details, absence.salarie_id]
+                args: [titre, message, JSON.stringify({ absence_id: absenceId }), absence.salarie_id]
             });
-            const notifId = Number(insRes.lastInsertRowid);
-            if (ctx.mainWindow && ctx.mainWindow.webContents) {
-                ctx.mainWindow.webContents.send('traitement-automatique', { id: notifId, type: 'demande_validee', titre, message, statut: 'success', user_id: absence.salarie_id, absence_id: absenceId });
-            }
-        } catch (errNotif) {
-            console.error('Erreur notification validerAbsence:', errNotif);
-        }
 
-        return { success: true };
+            await tx.commit();
+            return { absence, notifId: Number(insRes.lastInsertRowid), titre, message, dejaTraitee: false };
+        } finally {
+            tx.close();
+        }
+    }
+
+    safeHandle('validerAbsence', async (event, absenceId, adminId) => {
+        const res = await avecRetry(() => validerAbsenceUneFois(absenceId, adminId), { label: 'validerAbsence' });
+
+        // Event live (le salarié connecté sur ce poste voit le toast). Si dejaTraitee, la notif
+        // DB existe déjà : le polling du salarié la récupérera.
+        if (!res.dejaTraitee && ctx.mainWindow && ctx.mainWindow.webContents) {
+            ctx.mainWindow.webContents.send('traitement-automatique', {
+                id: res.notifId, type: 'demande_validee', titre: res.titre, message: res.message,
+                statut: 'success', user_id: res.absence.salarie_id, absence_id: absenceId
+            });
+        }
+        return { success: true, dejaTraitee: res.dejaTraitee };
     });
 
-    safeHandle('refuserAbsence', async (event, absenceId, adminId, motif) => {
-        const motifTrim = (motif || '').trim();
-        // UPDATE conditionnel — abort si déjà traitée ou supprimée
-        const upd = await ctx.db.execute({
-            sql: `UPDATE absences SET statut = 'refuse', date_validation = CURRENT_TIMESTAMP, validee_par = ?, motif_refus = ? WHERE id = ? AND statut = 'en_attente'`,
-            args: [adminId, motifTrim || null, absenceId]
-        });
-        if (Number(upd.rowsAffected) === 0) {
-            throw new Error('Demande introuvable ou déjà traitée (probablement retirée par le salarié).');
-        }
-
-        const absResult = await ctx.db.execute({
-            sql: 'SELECT * FROM absences WHERE id = ?',
-            args: [absenceId]
-        });
-        const absence = absResult.rows[0];
-        if (!absence) throw new Error('Absence introuvable après refus');
-
+    async function refuserAbsenceUneFois(absenceId, adminId, motifTrim) {
+        const tx = await ctx.db.transaction('write');
         try {
+            const upd = await tx.execute({
+                sql: `UPDATE absences SET statut = 'refuse', date_validation = CURRENT_TIMESTAMP, validee_par = ?, motif_refus = ? WHERE id = ? AND statut = 'en_attente'`,
+                args: [adminId, motifTrim || null, absenceId]
+            });
+            if (Number(upd.rowsAffected) === 0) {
+                await tx.rollback();
+                const absence = await verifierDejaTraitee(absenceId, adminId, 'refuse');
+                return { absence, notifId: null, dejaTraitee: true };
+            }
+
+            const absence = (await tx.execute({ sql: 'SELECT * FROM absences WHERE id = ?', args: [absenceId] })).rows[0];
+            if (!absence) throw new Error('Absence introuvable après refus');
+
             const typeLabel = LABELS_TYPE[absence.type] || absence.type;
             const periode = `du ${formatDate(absence.date_debut)} au ${formatDate(absence.date_fin)}`;
             const titre = `Demande refusée ✕`;
@@ -278,29 +316,35 @@ module.exports = function registerAbsencesHandlers(ctx, safeHandle) {
                     commentaire: absence.commentaire || null
                 }
             };
-            const detailsJson = JSON.stringify(snapshot);
-            const insRes = await ctx.db.execute({
+            const insRes = await tx.execute({
                 sql: `INSERT INTO notifications (type, titre, message, details, statut, user_id) VALUES ('demande_refusee', ?, ?, ?, 'error', ?)`,
-                args: [titre, message, detailsJson, absence.salarie_id]
+                args: [titre, message, JSON.stringify(snapshot), absence.salarie_id]
             });
-            const notifId = Number(insRes.lastInsertRowid);
-            if (ctx.mainWindow && ctx.mainWindow.webContents) {
-                ctx.mainWindow.webContents.send('traitement-automatique', {
-                    id: notifId,
-                    type: 'demande_refusee',
-                    titre,
-                    message,
-                    statut: 'error',
-                    user_id: absence.salarie_id,
-                    absence_id: snapshot.absence_id,
-                    absence_snapshot: snapshot.absence_snapshot
-                });
-            }
-        } catch (errNotif) {
-            console.error('Erreur notification refuserAbsence:', errNotif);
-        }
 
-        return { success: true };
+            await tx.commit();
+            return { absence, notifId: Number(insRes.lastInsertRowid), titre, message, snapshot, dejaTraitee: false };
+        } finally {
+            tx.close();
+        }
+    }
+
+    safeHandle('refuserAbsence', async (event, absenceId, adminId, motif) => {
+        const motifTrim = (motif || '').trim();
+        const res = await avecRetry(() => refuserAbsenceUneFois(absenceId, adminId, motifTrim), { label: 'refuserAbsence' });
+
+        if (!res.dejaTraitee && ctx.mainWindow && ctx.mainWindow.webContents) {
+            ctx.mainWindow.webContents.send('traitement-automatique', {
+                id: res.notifId,
+                type: 'demande_refusee',
+                titre: res.titre,
+                message: res.message,
+                statut: 'error',
+                user_id: res.absence.salarie_id,
+                absence_id: res.snapshot.absence_id,
+                absence_snapshot: res.snapshot.absence_snapshot
+            });
+        }
+        return { success: true, dejaTraitee: res.dejaTraitee };
     });
 
     safeHandle('deleteAbsence', async (event, absenceId, options = {}) => {

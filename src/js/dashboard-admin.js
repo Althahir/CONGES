@@ -314,7 +314,7 @@ async function chargerCalendrierGlobal() {
         
         // Récupérer tous les salariés et toutes les absences
         const salaries = await window.api.getAllSalaries();
-        const toutesAbsences = await window.api.getAllAbsences();
+        const toutesAbsences = await window.api.getAllAbsences(anneeCalendrier);
         const joursFeries = await window.api.getJoursFeries(anneeCalendrier);
 
         // Filtrer les absences pour l'année sélectionnée (inclure celles qui touchent l'année)
@@ -377,8 +377,8 @@ async function chargerCalendrierGlobal() {
         
         // En-tête des mois
         tableHTML += '<thead><tr>';
-        nomsMois.forEach(mois => {
-            tableHTML += `<th>${mois}</th>`;
+        nomsMois.forEach((mois, i) => {
+            tableHTML += `<th${estMoisCourant(anneeCalendrier, i) ? ' class="mois-courant"' : ''}>${mois}</th>`;
         });
         tableHTML += '</tr></thead><tbody>';
         
@@ -412,6 +412,7 @@ async function chargerCalendrierGlobal() {
                     });
                                         // Classes CSS
                     let cellClass = '';
+                    if (dateISO === isoAujourdhui()) cellClass += 'jour-aujourdhui ';
                     if (estFerie) cellClass += 'jour-ferie ';
                     if (estWeekend) cellClass += 'jour-weekend ';
                     
@@ -681,7 +682,11 @@ async function chargerJoursFeries() {
 
         container.querySelectorAll('.btn-supprimer-ferie').forEach(btn => {
             btn.addEventListener('click', async () => {
-                if (!confirm('Supprimer ce jour férié ?')) return;
+                const ok = await confirmModal({
+                    titre: 'Supprimer le jour férié', message: 'Supprimer ce jour férié ?',
+                    iconClass: 'fa-trash', confirmText: 'Supprimer', confirmClass: 'btn-danger'
+                });
+                if (!ok) return;
                 try {
                     await window.api.deleteJourFerie(parseInt(btn.dataset.id));
                     chargerJoursFeries();
@@ -807,7 +812,7 @@ function initRTTParams() {
         const forfait = parseInt(document.getElementById('rttForfaitJours').value) || 218;
 
         if (!annee || annee < 2022) {
-            alert('Veuillez saisir une année valide (à partir de 2022)');
+            toastAdmin('partial', 'Année invalide', 'Veuillez saisir une année valide (à partir de 2022).');
             return;
         }
 
@@ -895,7 +900,7 @@ function initRTTParams() {
     // Bouton Enregistrer
     document.getElementById('btnEnregistrerRTT').addEventListener('click', async () => {
         if (!rttCalcData) {
-            alert('Veuillez d\'abord calculer les RTT');
+            toastAdmin('partial', 'RTT non calculés', 'Veuillez d\'abord calculer les RTT.');
             return;
         }
 
@@ -910,7 +915,7 @@ function initRTTParams() {
             }, 1500);
         } catch (error) {
             console.error('Erreur ajout RTT:', error);
-            alert('Erreur lors de l\'enregistrement : ' + error.message);
+            toastAdmin('error', 'Enregistrement impossible', messageErreurIpc(error));
         }
     });
 }
@@ -1121,27 +1126,37 @@ window.editSalarie = async (salarieId) => {
 
 // Fonction pour désactiver un salarié
 window.deactivateSalarie = async (salarieId, nom, prenom) => {
-    if (confirm(`Êtes-vous sûr de vouloir désactiver ${prenom} ${nom} ?\n\nLe salarié ne pourra plus se connecter mais son historique sera conservé.`)) {
+    const ok = await confirmModal({
+        titre: 'Désactiver le salarié',
+        message: `Êtes-vous sûr de vouloir désactiver ${prenom} ${nom} ?\n\nLe salarié ne pourra plus se connecter mais son historique sera conservé.`,
+        iconClass: 'fa-user-slash', confirmText: 'Désactiver', confirmClass: 'btn-danger'
+    });
+    if (ok) {
         try {
             await window.api.deactivateSalarie(salarieId);
             await chargerSalaries();
-            alert('Salarié désactivé avec succès');
+            toastAdmin('success', 'Salarié désactivé', `${prenom} ${nom} a été désactivé.`);
         } catch (error) {
             console.error('Erreur désactivation:', error);
-            alert('Erreur lors de la désactivation');
+            toastAdmin('error', 'Désactivation impossible', messageErreurIpc(error));
         }
     }
 };
 
 // Fonction pour réinitialiser le mot de passe
 window.resetPassword = async (salarieId, nom, prenom) => {
-    if (confirm(`Réinitialiser le mot de passe de ${prenom} ${nom} ?\n\nLe salarié devra créer un nouveau mot de passe à sa prochaine connexion.`)) {
+    const ok = await confirmModal({
+        titre: 'Réinitialiser le mot de passe',
+        message: `Réinitialiser le mot de passe de ${prenom} ${nom} ?\n\nLe salarié devra créer un nouveau mot de passe à sa prochaine connexion.`,
+        iconClass: 'fa-key', confirmText: 'Réinitialiser'
+    });
+    if (ok) {
         try {
             await window.api.resetPassword(salarieId);
-            alert('Mot de passe réinitialisé avec succès');
+            toastAdmin('success', 'Mot de passe réinitialisé', `${prenom} ${nom} choisira un nouveau mot de passe à sa prochaine connexion.`);
         } catch (error) {
             console.error('Erreur réinitialisation:', error);
-            alert('Erreur lors de la réinitialisation');
+            toastAdmin('error', 'Réinitialisation impossible', messageErreurIpc(error));
         }
     }
 };
@@ -1513,10 +1528,13 @@ function escapeHtml(str) {
 
 // Modale de confirmation jolie réutilisable. Retourne une promise true/false.
 // Options : { titre, message, info?, iconClass?, confirmText?, confirmClass?, cancelText? }
-function confirmModal({ titre, message, info, iconClass, confirmText, confirmClass, cancelText }) {
+// hideCancel : une seule action (« OK ») → sert de remplaçant à alert() (cf. alerteModal).
+// Les dialogues natifs alert()/confirm() sont BANNIS : sous Windows, Electron peut perdre
+// le focus clavier après leur fermeture (champs de saisie inutilisables jusqu'à un Alt+Tab).
+function confirmModal({ titre, message, info, iconClass, confirmText, confirmClass, cancelText, hideCancel }) {
     return new Promise((resolve) => {
         const overlay = document.createElement('div');
-        overlay.className = 'modal';
+        overlay.className = 'modal modal-premier-plan';
         overlay.style.display = 'flex';
         overlay.innerHTML = `
             <div class="modal-content" style="max-width: 440px;">
@@ -1529,7 +1547,7 @@ function confirmModal({ titre, message, info, iconClass, confirmText, confirmCla
                     <p class="texte-refus-demande">${escapeHtml(message)}</p>
                 </div>
                 <div class="modal-footer">
-                    <button class="btn-secondary js-cancel">${escapeHtml(cancelText || 'Annuler')}</button>
+                    ${hideCancel ? '' : `<button class="btn-secondary js-cancel">${escapeHtml(cancelText || 'Annuler')}</button>`}
                     <button class="${confirmClass || 'btn-primary'} js-confirm">${escapeHtml(confirmText || 'Confirmer')}</button>
                 </div>
             </div>
@@ -1540,9 +1558,23 @@ function confirmModal({ titre, message, info, iconClass, confirmText, confirmCla
             resolve(result);
         };
         overlay.querySelector('.js-close').addEventListener('click', () => close(false));
-        overlay.querySelector('.js-cancel').addEventListener('click', () => close(false));
+        if (!hideCancel) overlay.querySelector('.js-cancel').addEventListener('click', () => close(false));
         overlay.querySelector('.js-confirm').addEventListener('click', () => close(true));
+        overlay.querySelector('.js-confirm').focus();
     });
+}
+
+// Remplaçant d'alert() : modale à un bouton, au-dessus de tout (y compris DB Browser / import).
+function alerteModal(titre, message, type = 'error') {
+    return confirmModal({
+        titre, message, hideCancel: true, confirmText: 'OK',
+        iconClass: type === 'error' ? 'fa-circle-exclamation' : 'fa-circle-info'
+    });
+}
+
+// Retour d'information léger (toast) — type : 'success' | 'error' | 'partial' (orange)
+function toastAdmin(type, titre, message) {
+    afficherNotificationPersistante(type, titre, message, type === 'error' ? 8000 : 4000, undefined, undefined, true);
 }
 
 function ouvrirCalendrierSalarieHistorique(salarieId, annee, options) {
@@ -1561,6 +1593,15 @@ function ouvrirCalendrierSalarieHistorique(salarieId, annee, options) {
     if (calendrierDiv) {
         setTimeout(() => calendrierDiv.scrollIntoView({ behavior: 'smooth', block: 'nearest' }), 100);
     }
+}
+
+// Message lisible d'une erreur IPC : retire le préfixe Electron
+// « Error invoking remote method 'x': Error: » et le marqueur [RESEAU] de utils-db.js.
+function messageErreurIpc(err) {
+    return String((err && err.message) || err || 'Erreur inconnue')
+        .replace(/^Error invoking remote method '[^']*':\s*/, '')
+        .replace(/^(Error|LibsqlError):\s*/, '')
+        .replace(/^\[RESEAU\]\s*/, '');
 }
 
 async function validerDemande(absenceId) {
@@ -1616,9 +1657,11 @@ async function validerDemande(absenceId) {
         if (salarieHistoriqueSelectionne) await chargerCalendrierHistorique();
     } catch (err) {
         console.error('Erreur validation demande:', err);
-        alert('Erreur : ' + (err.message || err));
+        afficherNotificationPersistante('error', 'Validation impossible', messageErreurIpc(err), 8000, undefined, undefined, true);
         if (btn) btn.disabled = false;
         if (btnRefuser) btnRefuser.disabled = false;
+        // Ne jamais laisser une carte périmée à l'écran (demande retirée par le salarié, etc.)
+        try { await loadDemandesEnAttente(); } catch (e) { console.error(e); }
     }
 }
 
@@ -1637,6 +1680,9 @@ function refuserDemande(absenceId) {
     const motifEl = document.getElementById('motifRefusDemande');
     if (motifEl) motifEl.value = '';
     document.getElementById('modalRefusDemande').style.display = 'flex';
+    // Curseur placé d'office dans le motif : l'admin peut taper directement, même si un
+    // élément gênait le clic (signalement LCE déc. 2026 : champ « inaccessible »).
+    if (motifEl) setTimeout(() => motifEl.focus(), 50);
 }
 
 function fermerModalRefusDemande() {
@@ -1663,7 +1709,9 @@ async function confirmerRefusDemande() {
         if (salarieHistoriqueSelectionne) await chargerCalendrierHistorique();
     } catch (err) {
         console.error('Erreur refus demande:', err);
-        alert('Erreur : ' + (err.message || err));
+        fermerModalRefusDemande();  // sinon le toast d'erreur resterait sous la modale (premier plan)
+        afficherNotificationPersistante('error', 'Refus impossible', messageErreurIpc(err), 8000, undefined, undefined, true);
+        try { await loadDemandesEnAttente(); } catch (e) { console.error(e); }
     } finally {
         btnConfirmer.disabled = false;
         btnAnnuler.disabled = false;
@@ -1720,6 +1768,17 @@ async function chargerAbsencesUser() {
     }
 }
 
+// Date du jour au format ISO local (AAAA-MM-JJ) — sert à mettre en évidence le jour J
+// et le mois en cours dans les calendriers « Mes Congés » et « Calendrier général ».
+function isoAujourdhui() {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function estMoisCourant(annee, mois) {
+    const d = new Date();
+    return annee === d.getFullYear() && mois === d.getMonth();
+}
+
 function genererCalendrierUser() {
     const calendrierContainer = document.getElementById('calendrierAnnuelUser');
     if (!calendrierContainer) return;
@@ -1733,6 +1792,7 @@ function genererCalendrierUser() {
     for (let mois = 0; mois < 12; mois++) {
         const moisDiv = document.createElement('div');
         moisDiv.className = 'mois-calendrier';
+        if (estMoisCourant(anneeActuelle, mois)) moisDiv.classList.add('mois-courant');
         
         const headerDiv = document.createElement('div');
         headerDiv.className = 'mois-header';
@@ -1773,6 +1833,7 @@ function genererCalendrierUser() {
             jourDiv.className = 'jour';
             jourDiv.textContent = jour;
             jourDiv.dataset.date = dateISO;
+            if (dateISO === isoAujourdhui()) jourDiv.classList.add('aujourdhui');
 
             if (dayOfWeek === 0 || dayOfWeek === 6) {
                 jourDiv.classList.add('weekend');
@@ -2459,9 +2520,12 @@ document.getElementById('btnEnregistrerConfig').addEventListener('click', async 
     const rttJour = parseInt(document.getElementById('rttJour').value);
     const rttMois = parseInt(document.getElementById('rttMois').value);
     
-    if (!confirm('Voulez-vous enregistrer cette configuration ?\n\nLes modifications seront prises en compte pour les prochains traitements automatiques.')) {
-        return;
-    }
+    const ok = await confirmModal({
+        titre: 'Enregistrer la configuration',
+        message: 'Voulez-vous enregistrer cette configuration ?\n\nLes modifications seront prises en compte pour les prochains traitements automatiques.',
+        iconClass: 'fa-floppy-disk', confirmText: 'Enregistrer'
+    });
+    if (!ok) return;
     
     const btn = document.getElementById('btnEnregistrerConfig');
     btn.disabled = true;
@@ -2471,12 +2535,12 @@ document.getElementById('btnEnregistrerConfig').addEventListener('click', async 
         await window.api.updateConfigTraitement('CP_ANNUEL', cpJour, cpMois);
         await window.api.updateConfigTraitement('RTT_ANNUEL', rttJour, rttMois);
         
-        alert('✅ Configuration enregistrée avec succès !');
+        toastAdmin('success', 'Configuration enregistrée', 'Les dates de traitement ont été mises à jour.');
         await chargerConfigTraitements();
         
     } catch (error) {
         console.error('Erreur:', error);
-        alert('❌ Erreur lors de l\'enregistrement de la configuration');
+        toastAdmin('error', 'Enregistrement impossible', messageErreurIpc(error));
     } finally {
         btn.disabled = false;
         btn.innerHTML = '<i class="fa-solid fa-save"></i> Enregistrer la configuration';
@@ -2609,7 +2673,7 @@ async function chargerStatistiques() {
 
     try {
         const [absences, salaries] = await Promise.all([
-            window.api.getAllAbsences(),
+            window.api.getAllAbsences(Number(annee)),
             window.api.getAllSalaries()
         ]);
         // Filtrer les absences de l'année
@@ -3116,10 +3180,15 @@ async function chargerContenuTable(tableName) {
         });
         // Suppression ligne
         container.querySelectorAll('.db-btn-delete-row').forEach(btn => {
-            btn.addEventListener('click', (e) => {
+            btn.addEventListener('click', async (e) => {
                 const tr = btn.closest('tr');
                 const pkValue = tr.dataset.pk;
-                if (confirm(`Supprimer la ligne ${_dbBrowserCurrentPk} = ${pkValue} de "${_dbBrowserCurrentTable}" ?\n\nIrréversible.`)) {
+                const ok = await confirmModal({
+                    titre: 'Supprimer la ligne',
+                    message: `Supprimer la ligne ${_dbBrowserCurrentPk} = ${pkValue} de "${_dbBrowserCurrentTable}" ?\n\nIrréversible.`,
+                    iconClass: 'fa-trash', confirmText: 'Supprimer', confirmClass: 'btn-danger'
+                });
+                if (ok) {
                     supprimerLigneDbBrowser(pkValue);
                 }
             });
@@ -3166,7 +3235,7 @@ function demarrerEditionCellule(td) {
             td.classList.add('db-cell-saved');
             setTimeout(() => td.classList.remove('db-cell-saved'), 600);
         } catch (err) {
-            alert('Erreur UPDATE : ' + (err.message || err));
+            alerteModal('Erreur UPDATE', messageErreurIpc(err));
             annuler();
         }
     };
@@ -3184,7 +3253,7 @@ async function supprimerLigneDbBrowser(pkValue) {
         await chargerContenuTable(_dbBrowserCurrentTable);
         await chargerTablesDbBrowser();
     } catch (err) {
-        alert('Erreur DELETE : ' + (err.message || err));
+        alerteModal('Erreur DELETE', messageErreurIpc(err));
     }
 }
 
@@ -3361,7 +3430,7 @@ document.getElementById('fileImportExcel').addEventListener('change', async (e) 
         
     } catch (error) {
         console.error('Erreur lecture fichier:', error);
-        alert('❌ Erreur lors de la lecture du fichier : ' + error.message);
+        alerteModal('Lecture du fichier impossible', messageErreurIpc(error));
         
         document.getElementById('btnSelectFileImport').disabled = false;
         document.getElementById('btnSelectFileImport').innerHTML = '<i class="fa-solid fa-folder-open"></i> Sélectionner le fichier';
@@ -4604,7 +4673,13 @@ async function init() {
 
     // Polling toutes les 30s pour détecter les changements depuis d'autres postes
     let _dernierNbNotifs = (window._notificationsEnAttente || []).length;
-    window._pollingIntervalId = setInterval(async () => {
+    // Polling suspendu quand la fenêtre est réduite / masquée (document.hidden) : aucune
+    // requête Turso pour un poste laissé ouvert en arrière-plan. Rafraîchissement immédiat
+    // au retour. Garde anti-chevauchement si un tick dure plus longtemps que prévu.
+    let _pollingEnCours = false;
+    const tickPolling = async () => {
+        if (document.hidden || _pollingEnCours) return;
+        _pollingEnCours = true;
         try {
             const anciennes = _dernierNbNotifs;
             const notifications = await window.api.getNotificationsNonLues(user.id);
@@ -4637,8 +4712,14 @@ async function init() {
             await loadDemandesEnAttente();
         } catch (e) {
             console.error('[POLLING] Erreur:', e);
+        } finally {
+            _pollingEnCours = false;
         }
-    }, 30000);
+    };
+    window._pollingIntervalId = setInterval(tickPolling, 30000);
+    document.addEventListener('visibilitychange', () => {
+        if (!document.hidden) tickPolling();
+    });
 }
 // ========== SECTION HISTORIQUE COMPLET ==========
 

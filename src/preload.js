@@ -250,7 +250,7 @@ contextBridge.exposeInMainWorld('api', {
     /** @param {number} salarieId @returns {Promise<Absence[]>} */
     getAbsences: (salarieId) => ipcRenderer.invoke('getAbsences', salarieId),
     /** @returns {Promise<AbsenceAvecSalarie[]>} */
-    getAllAbsences: () => ipcRenderer.invoke('getAllAbsences'),
+    getAllAbsences: (annee) => ipcRenderer.invoke('getAllAbsences', annee),
     /** @returns {Promise<AbsenceAvecSalarie[]>} */
     getAbsencesEnAttente: () => ipcRenderer.invoke('getAbsencesEnAttente'),
     /** @param {number} salarieId @param {number} annee @returns {Promise<{cp: number, rtt: number, recup_heures: number}>} */

@@ -132,7 +132,7 @@ rtt_annuels           (id, annee_debut, date_debut, date_fin, nb_jours_periode, 
 heures_supplementaires(id, salarie_id, date, heures, commentaire, date_creation, source)
                       -- heures: peut être négatif (retrait/récupération) ou positif (crédit)
                       -- source: 'manuel' (saisie modale) | 'import_excel' (import des onglets RECUP <Nom>)
-db_version            (version) -- actuellement v9
+db_version            (version) -- actuellement v10 (v10 = index historique_traitements + notifications + absences.date_fin)
 ```
 
 ---
@@ -160,7 +160,7 @@ db_version            (version) -- actuellement v9
 **Auth** (`auth.js`) : `login`, `checkFirstLogin`, `setPassword`, `resetPassword`
 **Salariés** (`salaries.js`) : `getSalarie`, `getAllSalaries`, `createSalarie`, `updateSalarie`, `deactivateSalarie`
 **Soldes** (`soldes.js`) : `getSoldes`, `updateSoldes`, `updateSoldesAfterAbsence`
-**Absences** (`absences.js`) : `createAbsence`, `getAbsences`, `getAllAbsences`, `deleteAbsence`, `updateAbsence`, `validerAbsence`, `refuserAbsence`, `getAbsencesEnAttente`, `getEnAttenteParSalarie`
+**Absences** (`absences.js`) : `createAbsence`, `getAbsences`, `getAllAbsences(annee?)` (filtre SQL par année, sans paramètre = tout), `deleteAbsence`, `updateAbsence`, `validerAbsence`, `refuserAbsence`, `getAbsencesEnAttente`, `getEnAttenteParSalarie`
 **Heures sup** (`heures-sup.js`) : `ajouter-recup`, `getHeuresSup`, `updateHeureSup`, `deleteHeureSup`, `getHistoriqueRecupComplet` (union heures_supplementaires + absences RECUP pour la modale « Heures de récup »)
 **Jours fériés** (`jours-feries.js`) : `getJoursFeries`, `addJourFerie`, `deleteJourFerie`
 **RTT** (`rtt.js`) : `getRTTAnnuels`, `addRTTAnnuel`
@@ -210,7 +210,7 @@ Admin : height: calc(100vh - 160px)  /* header + nav + padding */
 
 ---
 
-## État actuel du projet (20/05/2026 — v1.2.0 buildée, à publier sur GitHub)
+## État actuel du projet (19/12/2026 — v1.2.3)
 
 **Fonctionnel** : authentification, CRUD salariés, pose d'absences (CP/RTT/RECUP), calendrier annuel + global, soldes compacts avec couleurs contextuelles + ligne « en attente », traitements automatiques CP mensuel + CP annuel + RTT, export PDF (congés + récap salarié + stats), notifications DB + toasts (auto-dismiss côté user 5s, côté admin sur demande), jours fériés (auto-génération), heures supplémentaires, import/export Excel, statistiques (Chart.js), dark mode complet, drag-to-select calendrier, demi-journées (AM/PM).
 
@@ -257,7 +257,7 @@ Admin : height: calc(100vh - 160px)  /* header + nav + padding */
 - `getTursoConfig` détecte `app.isPackaged` :
   - **Dev** (`npm start`) → `file:DOCS/conges.db` via `@libsql/client` (pas de token)
   - **Prod** (installeur Squirrel) → Turso cloud via `config.json` (comportement inchangé)
-- Script `scripts/dump-turso-to-local.js` : copie Turso → `DOCS/conges.db` avec backup auto, désactivation FK pendant l'import (Turso ne vérifie pas les FK, SQLite local oui), vérification d'intégrité finale via `PRAGMA foreign_key_check`.
+- Script `scripts/dump-turso-to-local.js` : copie Turso → `DOCS/conges.db` avec backup auto, désactivation FK pendant l'import (Turso ne vérifie pas les FK, SQLite local oui), vérification d'intégrité finale via `PRAGMA foreign_key_check`. Remet ensuite le mot de passe `dev` sur tous les comptes de la copie locale (option `--garder-mdp` pour conserver les vrais hash) — connexion possible avec n'importe quel compte en dev.
 - ⚠️ **`DOCS/conges.db` est dans le `.gitignore`** (ainsi que `*.db.bak`, `*.db-journal`) — JAMAIS la commiter, contient les vraies données prod copiées.
 - Badge **DEV** rouge dans le header (3 pages) visible uniquement quand `app.isPackaged === false`. Handler IPC `getIsDev` exposé via `window.api.getIsDev()`.
 
@@ -400,6 +400,17 @@ Admin : height: calc(100vh - 160px)  /* header + nav + padding */
   - Sync user universelle : simplifie l'onboarding, garantit que personne n'oublie d'activer. Le user peut toujours refuser au cas par cas (en fermant la fenêtre Outlook qui s'ouvre).
 
 - **Alternatives écartées** : Microsoft Graph API (écrire dans `contact@laciotatentreprendre.fr` calendrier partagé) et mail SMTP avec auto-accept côté `contact@`. Abandonnés après discussion équipe : le calendrier individuel par poste suffit. Si le besoin remonte un jour, ~1-2j de dev pour le module Graph.
+
+**v1.2.3 (19/12/2026) — Robustesse réseau validation + dialogues natifs + polling + calendriers** :
+
+- **Validation / refus atomiques** (`absences.js`) : signalement LCE « Erreur au clic sur Valider, ça passe en recliquant ». Cause : connexion Turso morte (veille, Wi-Fi) + écritures séparées sans transaction (risque : demande `valide` sans débit de solde — vérifié en prod : 0 cas). Désormais `validerAbsence` / `refuserAbsence` = une transaction `ctx.db.transaction('write')` (statut + soldes + notif DB), rejouée par `avecRetry` sur erreur réseau ; si un essai précédent a été commité (réponse perdue), relecture du statut → succès idempotent (`dejaTraitee`). Ligne `soldes` créée si absente (demande de janvier validée en décembre).
+- **`src/handlers/utils-db.js`** (nouveau) : `estErreurReseau`, `avecRetry` (3 tentatives, message final `[RESEAU] …` lisible), `clientAvecRetry` (Proxy sur le client : seules les **lectures** SELECT/PRAGMA sont retentées automatiquement ; jamais les écritures — risque de doublon).
+- **Réveil connexion** (`main.js`) : `SELECT 1` sur `powerMonitor` resume / unlock-screen et `browser-window-focus` (throttle 60 s).
+- **Dialogues natifs bannis** : sous Windows, Electron perd le focus clavier après `alert()`/`confirm()` (champs inutilisables jusqu'à Alt+Tab) — cause probable du « champ motif de refus inaccessible ». Les 22 appels remplacés : `confirmModal` (+ option `hideCancel`), `alerteModal`, `toastAdmin` (admin), `toastErreurUser` (user), `confirmLogin` (login). Classe `.modal-premier-plan` (z-index 10050, au-dessus des toasts et du DB Browser). Modale de refus : focus auto sur le motif, placeholder corrigé (le motif n'est PAS transmis au salarié). **Ne plus utiliser `alert()` / `confirm()`.**
+- **Migration v10** : index `idx_historique_type_annee`, `idx_notifications_lue`, `idx_notifications_user` (présents en prod mais créés hors code) + `idx_absences_date_fin`.
+- **Polling** : `getAllAbsences(annee)` filtré en SQL (calendriers globaux + stats) ; purge au démarrage des notifs lues > 6 mois ; polling suspendu si `document.hidden`, tick immédiat au retour, garde anti-chevauchement.
+- **Calendriers** : mois en cours + jour J mis en évidence en orange (Mes Congés + Calendrier général, user + admin). Fix débordement des mois sur 6 lignes (mars / août 2026) côté admin : `.jour { height: 30px }` de `dashboard-admin.css` neutralisé dans `#mes-conges-section`.
+- **Dev** : `dump-turso-to-local.js` remet le mot de passe `dev` sur tous les comptes de la copie locale (`--garder-mdp` pour l'éviter).
 
 **Manquant / en cours** : voir `DOCS/TODO.md`
 
